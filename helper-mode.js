@@ -597,7 +597,10 @@
   var UI_CSS = [
     '*, *::before, *::after { box-sizing: border-box; }',
     ':host { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }',
-    '.wrap { position: fixed; right: 20px; bottom: 20px; z-index: 10040; display: flex; flex-direction: column; align-items: flex-end; gap: 10px; }',
+    /* z-index 1035: sobre la barra inferior de Moodle (#sticky-footer, 1020) y
+       bajo los modales y cajones laterales (1040+). right/bottom los ajusta _place(). */
+    '.wrap { position: fixed; right: 20px; bottom: 20px; z-index: 1035; display: flex; flex-direction: column; align-items: flex-end; gap: 10px;',
+    '  transition: right .2s ease, bottom .2s ease; }',
     '.launcher { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border: none; border-radius: 999px;',
     '  background: #2563eb; color: #fff; font-size: 13px; font-weight: 600; cursor: pointer; box-shadow: 0 6px 18px rgba(0,0,0,.22); }',
     '.launcher:hover { background: #1d4ed8; }',
@@ -640,6 +643,97 @@
   var _host = null;
   var _ui = null;   /* referencias a elementos del diálogo */
   var _mode = null;
+
+  // ------------------------------------------------------------------
+  // Ubicación del botón: esquina inferior derecha, pero sin tapar lo que
+  // Moodle fija ahí (barra inferior con «Guardar» o acciones masivas, fila de
+  // promedios del calificador, cajón lateral de bloques...).
+  // ------------------------------------------------------------------
+  var GAP = 20;
+  var _placeTimer = null;
+  var _spacer = null;
+
+  /* Elemento fijo (fixed/sticky) que contiene a `el`, o null si no estorba */
+  function _obstacleBox(el, cache) {
+    var W = document.documentElement.clientWidth;
+    var H = window.innerHeight;
+    for (var n = el; n && n !== document.body && n !== document.documentElement; n = n.parentElement) {
+      /* getAttribute y no n.id: en un <form> con un campo name="id" (el
+         calificador lo tiene), form.id devuelve ese campo y no un texto */
+      var nid = n.getAttribute('id') || '';
+      if (n === _host || nid.indexOf('ba-') === 0) return null; /* Better Aula */
+      var pos = cache.get(n);
+      if (pos === undefined) {
+        pos = getComputedStyle(n).position;
+        cache.set(n, pos);
+      }
+      if (pos === 'fixed' || pos === 'sticky') {
+        var r = n.getBoundingClientRect();
+        /* Capas que cubren casi toda la pantalla (fondos de modales): no se esquivan */
+        if (r.width > W * 0.6 && r.height > H * 0.5) return null;
+        return r;
+      }
+    }
+    return null;
+  }
+
+  function _place() {
+    if (!_ui) return;
+    var W = document.documentElement.clientWidth;
+    var H = window.innerHeight;
+    var lw = _ui.launcher.offsetWidth || 180;
+    var lh = _ui.launcher.offsetHeight || 36;
+    var right = GAP, bottom = GAP;
+    var cache = new Map();
+
+    /* Se revisa el área que ocuparía el botón; si algo fijo la tapa, se sube
+       (barras) o se corre a la izquierda (cajones altos), y se vuelve a revisar
+       por si hay otra cosa encima (p. ej. la fila de promedios sobre la barra). */
+    for (var pass = 0; pass < 5; pass++) {
+      var moved = false;
+      [4, lw / 2, lw - 4].forEach(function (dx) {
+        [4, lh / 2, lh - 4].forEach(function (dy) {
+          var x = W - right - dx, y = H - bottom - dy;
+          if (x < 0 || y < 0) return;
+          document.elementsFromPoint(x, y).forEach(function (el) {
+            var r = _obstacleBox(el, cache);
+            if (!r) return;
+            if (r.height > H * 0.5) {
+              var nr = Math.round(W - r.left + GAP);
+              if (nr > right && nr < W - lw) { right = nr; moved = true; }
+            } else {
+              var nb = Math.round(H - r.top + 12);
+              if (nb > bottom && nb < H - lh) { bottom = nb; moved = true; }
+            }
+          });
+        });
+      });
+      if (!moved) break;
+    }
+
+    _ui.wrap.style.right = right + 'px';
+    _ui.wrap.style.bottom = bottom + 'px';
+    _ui.dialog.style.maxHeight = Math.max(200, H - bottom - lh - 90) + 'px';
+
+    /* Espacio al final del contenido para que, al llegar abajo del todo, el
+       botón no tape la última fila (p. ej. la casilla «Excluir»). En Aula el
+       que se desplaza es #page, por eso va dentro de #region-main. */
+    var holder = document.getElementById('region-main') || document.body;
+    if (!_spacer || _spacer.parentNode !== holder) {
+      if (_spacer) _spacer.remove();
+      _spacer = document.createElement('div');
+      _spacer.id = 'ba-helper-spacer';
+      _spacer.setAttribute('aria-hidden', 'true');
+      holder.appendChild(_spacer);
+    }
+    _spacer.style.height = (lh + bottom - GAP + 16) + 'px';
+  }
+
+  /* Moodle anima su barra inferior y los cajones: recalcular cuando se asientan */
+  function _schedulePlace() {
+    clearTimeout(_placeTimer);
+    _placeTimer = setTimeout(_place, 150);
+  }
 
   function _el(tag, cls, text) {
     var el = document.createElement(tag);
@@ -696,6 +790,13 @@
       if (e.key === 'Escape') { e.stopPropagation(); _toggleDialog(false); }
     });
 
+    _place();
+    [600, 1500].forEach(function (ms) { setTimeout(_place, ms); });
+    window.addEventListener('resize', _schedulePlace);
+    document.addEventListener('scroll', _schedulePlace, { capture: true, passive: true }); /* #page, no window */
+    document.addEventListener('transitionend', _schedulePlace, true);
+    document.addEventListener('change', _schedulePlace, true); /* p. ej. acciones masivas al marcar filas */
+
     if (!cfg.action) return; /* Solo aviso (needsEditing) */
 
     var itemSelect = null;
@@ -750,6 +851,12 @@
 
   function _unmount() {
     if (!_host) return;
+    window.removeEventListener('resize', _schedulePlace);
+    document.removeEventListener('scroll', _schedulePlace, true);
+    document.removeEventListener('transitionend', _schedulePlace, true);
+    document.removeEventListener('change', _schedulePlace, true);
+    clearTimeout(_placeTimer);
+    if (_spacer) { _spacer.remove(); _spacer = null; }
     _clearMarks();
     _host.remove();
     _host = null;
@@ -762,6 +869,7 @@
     _ui.dialog.classList.toggle('open', open);
     _ui.launcher.setAttribute('aria-expanded', open ? 'true' : 'false');
     _ui.wrap.classList.toggle('dark', document.documentElement.classList.contains('ba-dark-mode'));
+    _place();
     if (open && _ui.area) _ui.area.focus();
   }
 
