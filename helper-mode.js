@@ -75,28 +75,53 @@
     return keys;
   }
 
-  /* Índice clave → posiciones de targets[] (cada target tiene .text) */
+  /* Palabras de un nombre: sin tildes, minúsculas, sin iniciales sueltas */
+  function _nameTokens(s) {
+    return String(s).normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
+      .split(/[^a-z]+/).filter(function (w) { return w.length >= 2; });
+  }
+
+  /* ¿Parece un nombre? (al menos dos palabras y sin dígitos) */
+  function _isNameLike(s) {
+    return !/\d/.test(s) && _nameTokens(s).length >= 2;
+  }
+
+  /* Índice para emparejar: claves (correo, RUT, ID) → posiciones de targets[],
+     y las palabras del nombre de cada target (cada target tiene .text y .name) */
   function _buildIndex(targets) {
     var index = {};
+    var names = [];
     var withoutKeys = 0;
     targets.forEach(function (t, i) {
       var keys = _rowKeys(t.text);
-      if (!keys.length) withoutKeys++;
+      names.push(_nameTokens(t.name || ''));
+      if (!keys.length && !names[i].length) withoutKeys++;
       keys.forEach(function (k) {
         if (!index[k]) index[k] = [];
         if (index[k].indexOf(i) === -1) index[k].push(i);
       });
     });
-    return { map: index, withoutKeys: withoutKeys };
+    return { map: index, names: names, withoutKeys: withoutKeys };
   }
 
-  /* Retorna la lista de posiciones que calzan con un identificador pegado */
+  /* Retorna las posiciones que calzan con lo pegado: por correo/RUT/ID, o por
+     nombre (todas las palabras pegadas están en el nombre de la fila, sin
+     importar el orden ni las tildes: "Ana Rojas" calza con "ANA MARÍA ROJAS PEÑA") */
   function _lookup(index, raw) {
-    var variants = _keyVariants(raw);
-    for (var i = 0; i < variants.length; i++) {
-      if (index.map[variants[i]]) return index.map[variants[i]];
+    if (_isIdLike(raw)) {
+      var variants = _keyVariants(raw);
+      for (var i = 0; i < variants.length; i++) {
+        if (index.map[variants[i]]) return index.map[variants[i]];
+      }
+      return [];
     }
-    return [];
+    var words = _nameTokens(raw);
+    if (words.length < 2) return [];
+    var hits = [];
+    index.names.forEach(function (name, j) {
+      if (words.every(function (w) { return name.indexOf(w) !== -1; })) hits.push(j);
+    });
+    return hits;
   }
 
   /* Texto de un elemento con un espacio entre cada nodo de texto: textContent
@@ -114,22 +139,42 @@
     return el ? (el.textContent || '').replace(/\s+/g, ' ').trim() : '';
   }
 
+  /* Nombre del estudiante de una fila: el enlace a su perfil (o la primera
+     celda), sin el círculo de iniciales ni textos ocultos */
+  function _nameOf(tr) {
+    if (!tr) return '';
+    var cell = tr.querySelector('a[href*="/user/view.php"]') || tr.querySelector('th, td');
+    if (!cell) return '';
+    var clone = cell.cloneNode(true);
+    clone.querySelectorAll('.userinitials, .sr-only, .accesshide, .visually-hidden').forEach(function (n) {
+      n.remove();
+    });
+    return _textOf(clone);
+  }
+
   // ------------------------------------------------------------------
   // Lectura de la lista pegada
   // ------------------------------------------------------------------
 
-  /* Lista de identificadores (grupos, entregas): todo lo que parezca un id */
+  /* Lista de personas (grupos, entregas): todo lo que parezca correo, RUT o
+     ID; si una línea no tiene ninguno, se usan los nombres que traiga */
   function _parseIdList(text) {
     var ids = [];
     var ignored = [];
     text.split(/\r?\n/).forEach(function (line) {
       if (!line.trim()) return;
+      var cells = line.split(/[\t,;]+/);
       var found = false;
-      line.split(/[\t,;]+/).forEach(function (cell) {
+      cells.forEach(function (cell) {
         cell.split(/\s+/).forEach(function (part) {
           if (_isIdLike(part)) { ids.push(part.trim()); found = true; }
         });
       });
+      if (!found) {
+        cells.forEach(function (cell) {
+          if (_isNameLike(cell)) { ids.push(cell.trim()); found = true; }
+        });
+      }
       if (!found) ignored.push(line.trim());
     });
     return { ids: ids, ignored: ignored };
@@ -152,15 +197,23 @@
         for (var i = 0; i < cells.length; i++) {
           if (_isIdLike(cells[i])) { k = i; break; }
         }
+        /* Sin correo ni RUT: usar la primera celda que parezca un nombre */
+        for (var j = 0; k === -1 && j < cells.length; j++) {
+          if (_isNameLike(cells[j])) k = j;
+        }
         if (k !== -1) {
           key = cells[k];
           grade = cells[k + 1] || '';
           feedback = cells.slice(k + 2).join(' ').trim();
         }
       } else {
-        /* "correo nota comentario" o "correo,nota,comentario" */
+        /* "correo nota comentario", "correo,nota,comentario" o "Nombre Apellido nota" */
         var m = line.trim().match(/^(\S+?)[\s,]+(-?\d+(?:[.,]\d+)?)(?:[\s,]+(.*))?$/);
-        if (m && _isIdLike(m[1])) {
+        if (!(m && _isIdLike(m[1]))) {
+          m = line.trim().match(/^([^\d,]+?)[\s,]+(-?\d+(?:[.,]\d+)?)(?:[\s,]+(.*))?$/);
+          if (m && !_isNameLike(m[1])) m = null;
+        }
+        if (m) {
           key = m[1];
           grade = m[2];
           feedback = (m[3] || '').trim();
@@ -186,6 +239,12 @@
     return location.pathname.replace(/\/+$/, '');
   }
 
+  /* Sin modo de edición, Moodle muestra las notas como texto (sin casillas) */
+  function _editingOff() {
+    return !document.body.classList.contains('editing') &&
+           !!document.querySelector('.editmode-switch-form');
+  }
+
   function _detect() {
     var path = _path();
 
@@ -198,11 +257,13 @@
       });
       /* Vista de un ítem con varios estudiantes (no la vista de un estudiante) */
       if (Object.keys(items).length === 1 && Object.keys(users).length > 1) return 'singleview';
-      return null;
+      var view = new URLSearchParams(location.search).get('item');
+      return (!fields.length && view !== 'user' && _editingOff()) ? 'needsEditing' : null;
     }
 
     if (/\/grade\/report\/grader\/index\.php$/.test(path)) {
-      return document.querySelector('[name^="grade["]') ? 'grader' : null;
+      if (document.querySelector('[name^="grade["]')) return 'grader';
+      return _editingOff() ? 'needsEditing' : null;
     }
 
     if (/\/group\/members\.php$/.test(path)) {
@@ -237,6 +298,7 @@
         uid: m[2],
         tr: r.tr,
         text: r.text,
+        name: _nameOf(r.tr),
         grade: el,
         feedback: document.querySelector('[name="feedback_' + m[1] + '_' + m[2] + '"]')
       });
@@ -270,6 +332,7 @@
         uid: m[1],
         tr: r.tr,
         text: r.text,
+        name: _nameOf(r.tr),
         grade: el,
         feedback: document.querySelector('[name="feedback[' + m[1] + '][' + itemId + ']"]')
       });
@@ -312,12 +375,13 @@
     var res = { lines: [], lists: [] };
 
     if (!parsed.rows.length) {
-      res.lines.push('No encontré líneas con un identificador y una nota.');
+      res.lines.push('No encontré líneas con un nombre, correo o RUT y una nota.');
       res.lists.push({ title: 'Líneas sin leer', items: parsed.ignored });
       return res;
     }
 
     var notFound = [], ambiguous = [], locked = [], repeated = [];
+    var byName = 0;
     var done = {};   /* posición → true: se llenó */
     var seen = {};   /* posición → true: estaba en la lista (aunque no se llenara) */
     var filled = 0;
@@ -329,6 +393,7 @@
       var t = targets[hits[0]];
       if (seen[hits[0]]) repeated.push(row.key);
       seen[hits[0]] = true;
+      if (!_isIdLike(row.key)) byName++;
 
       var touched = false;
       if (row.grade) {
@@ -346,9 +411,13 @@
     var missing = targets.length - Object.keys(seen).length;
     res.lines.push('Llené ' + filled + ' estudiante(s) a partir de ' + parsed.rows.length + ' línea(s) leídas (marcados en verde).');
     if (filled) res.lines.push('Todavía no se guarda nada: revisa y aprieta «' + saveLabel + '» de Moodle.');
-    if (missing > 0) res.lines.push(missing + ' estudiante(s) de esta página no estaban en tu lista y quedaron igual.');
+    if (byName) res.lines.push(byName + ' emparejado(s) por nombre: revisa que sean las personas correctas.');
+    if (missing > 0) res.lines.push(missing + ' de los ' + targets.length + ' estudiantes de esta página no estaban en tu lista y quedaron igual.');
+    if (notFound.length) {
+      res.lines.push('Solo se llenan los estudiantes que se ven en esta página: si faltan, elige mostrar todos (abajo de la tabla) y vuelve a pegar.');
+    }
     if (index.withoutKeys === targets.length && targets.length) {
-      res.lines.push('La tabla no muestra correos ni Número de ID, así que no puedo emparejar. Revisa la configuración de identidad de usuario del curso.');
+      res.lines.push('No pude leer nombres, correos ni Número de ID en la tabla, así que no puedo emparejar.');
     }
 
     res.lists.push({ title: 'No están en esta página', items: notFound });
@@ -367,25 +436,35 @@
     var parsed = _parseIdList(text);
 
     if (!parsed.ids.length) {
-      res.lines.push('No encontré correos ni RUT en la lista.');
+      res.lines.push('No encontré nombres, correos ni RUT en la lista.');
       return res;
     }
 
     var options = Array.prototype.slice.call(add.options).filter(function (o) { return !o.disabled; });
-    var targets = options.map(function (o) { return { opt: o, text: o.textContent }; });
+    /* Texto de cada opción: "NOMBRE APELLIDOS (RUT, correo) (n.º grupos)" */
+    var targets = options.map(function (o) {
+      return { opt: o, text: o.textContent, name: o.textContent.split('(')[0] };
+    });
     var index = _buildIndex(targets);
 
     var members = current
-      ? Array.prototype.slice.call(current.options).map(function (o) { return { text: o.textContent }; })
+      ? Array.prototype.slice.call(current.options).map(function (o) {
+          return { text: o.textContent, name: o.textContent.split('(')[0] };
+        })
       : [];
     var memberIndex = _buildIndex(members);
 
     var picked = {};
     var notFound = [], ambiguous = [], already = [];
+    var byName = 0;
 
     parsed.ids.forEach(function (id) {
       var hits = _lookup(index, id);
-      if (hits.length === 1) { picked[hits[0]] = true; return; }
+      if (hits.length === 1) {
+        picked[hits[0]] = true;
+        if (!_isIdLike(id)) byName++;
+        return;
+      }
       if (hits.length > 1) { ambiguous.push(id); return; }
       if (_lookup(memberIndex, id).length) { already.push(id); return; }
       notFound.push(id);
@@ -402,6 +481,7 @@
       if (btn) btn.classList.add('ba-helper-attention');
       add.classList.add('ba-helper-filled');
     }
+    if (byName) res.lines.push(byName + ' emparejado(s) por nombre: revisa que sean las personas correctas.');
     if (!options.length && add.options.length) {
       res.lines.push('Moodle no está mostrando la lista completa de posibles miembros (pasa con cursos grandes). Usa el buscador de la lista para acotarla y vuelve a pegar.');
     }
@@ -413,7 +493,7 @@
     res.lists.push({ title: 'No aparecen en posibles miembros', items: notFound });
     res.lists.push({ title: 'Ya están en el grupo', items: already });
     res.lists.push({ title: 'Calzan con más de una persona (no se seleccionaron)', items: ambiguous });
-    res.lists.push({ title: 'Líneas sin correo ni RUT', items: parsed.ignored });
+    res.lists.push({ title: 'Líneas sin nombre, correo ni RUT', items: parsed.ignored });
     return res;
   }
 
@@ -423,23 +503,26 @@
     var parsed = _parseIdList(text);
 
     if (!parsed.ids.length) {
-      res.lines.push('No encontré correos ni RUT en la lista.');
+      res.lines.push('No encontré nombres, correos ni RUT en la lista.');
       return res;
     }
 
     var boxes = Array.prototype.slice.call(document.querySelectorAll('[name="selectedusers"]'));
     var targets = boxes.map(function (box) {
       var tr = box.closest('tr');
-      return { box: box, tr: tr, text: _textOf(tr) };
+      return { box: box, tr: tr, text: _textOf(tr), name: _nameOf(tr) };
     });
     var index = _buildIndex(targets);
 
     var picked = {};
     var notFound = [], ambiguous = [];
+    var byName = 0;
     parsed.ids.forEach(function (id) {
       var hits = _lookup(index, id);
-      if (hits.length === 1) picked[hits[0]] = true;
-      else if (hits.length > 1) ambiguous.push(id);
+      if (hits.length === 1) {
+        picked[hits[0]] = true;
+        if (!_isIdLike(id)) byName++;
+      } else if (hits.length > 1) ambiguous.push(id);
       else notFound.push(id);
     });
 
@@ -454,16 +537,17 @@
     var count = Object.keys(picked).length;
     res.lines.push('Marqué ' + count + ' fila(s) y desmarqué el resto.');
     if (count) res.lines.push('Ahora usa las acciones masivas de Moodle (Extender, Mensaje, Descargar…).');
+    if (byName) res.lines.push(byName + ' emparejado(s) por nombre: revisa que sean las personas correctas.');
     if (notFound.length) {
-      res.lines.push('Si faltan personas, revisa los filtros y que «Por página» esté en «Todos».');
+      res.lines.push('En pantalla hay ' + targets.length + ' fila(s). Si faltan personas, revisa los filtros y que «Por página» esté en «Todos».');
     }
     if (index.withoutKeys === targets.length && targets.length) {
-      res.lines.push('La tabla no muestra correos ni Número de ID, así que no puedo emparejar.');
+      res.lines.push('No pude leer nombres, correos ni Número de ID en la tabla, así que no puedo emparejar.');
     }
 
     res.lists.push({ title: 'No aparecen en esta tabla', items: notFound });
     res.lists.push({ title: 'Calzan con más de una fila (no se marcaron)', items: ambiguous });
-    res.lists.push({ title: 'Líneas sin correo ni RUT', items: parsed.ignored });
+    res.lists.push({ title: 'Líneas sin nombre, correo ni RUT', items: parsed.ignored });
     return res;
   }
 
@@ -474,30 +558,36 @@
     singleview: {
       button: 'Pegar notas',
       title: 'Pegar notas',
-      help: 'Una línea por estudiante: correo o RUT/Número de ID, nota y, si quieres, un comentario. Puedes copiar las columnas directo desde Excel o Sheets.',
-      placeholder: 'ana.rojas@usm.cl\t87\tBuen informe\n12.345.678-9\t64,5',
+      help: 'Una línea por estudiante: nombre (esta tabla solo muestra nombres), correo o RUT, la nota y, si quieres, un comentario. Puedes copiar las columnas directo desde Excel o Sheets.',
+      placeholder: 'Ana Rojas\t87\tBuen informe\nana.rojas@usm.cl\t87\n12.345.678-9\t64,5',
       action: 'Llenar notas'
     },
     grader: {
       button: 'Pegar notas',
       title: 'Pegar notas en una columna',
-      help: 'Elige el ítem y pega una línea por estudiante: correo o RUT/Número de ID y la nota. Solo se llenan los estudiantes de esta página.',
+      help: 'Elige el ítem y pega una línea por estudiante: correo, RUT/Número de ID o nombre, y la nota. Solo se llenan los estudiantes de esta página.',
       placeholder: 'ana.rojas@usm.cl\t87\n12.345.678-9\t64,5',
       action: 'Llenar columna'
     },
     groups: {
       button: 'Agregar desde lista',
       title: 'Seleccionar personas para este grupo',
-      help: 'Pega correos o RUT, uno por línea (también sirven separados por comas o una columna de Excel).',
+      help: 'Pega correos, RUT o nombres, uno por línea (también sirven separados por comas o una columna de Excel).',
       placeholder: 'ana.rojas@usm.cl\n12.345.678-9',
       action: 'Seleccionar'
     },
     submissions: {
       button: 'Seleccionar desde lista',
       title: 'Marcar entregas desde una lista',
-      help: 'Pega correos o RUT, uno por línea. Se marcan esas filas (y se desmarca el resto) para usar Extender, Mensaje o Descargar.',
+      help: 'Pega correos, RUT o nombres, uno por línea. Se marcan esas filas (y se desmarca el resto) para usar Extender, Mensaje o Descargar.',
       placeholder: 'ana.rojas@usm.cl\n12.345.678-9',
       action: 'Marcar filas'
+    },
+    /* Vista simple o calificador con el modo de edición apagado: solo un aviso */
+    needsEditing: {
+      button: 'Pegar notas',
+      title: 'Activa el modo de edición',
+      help: 'Moodle solo muestra casillas para escribir notas con el «Modo de edición» activado (el interruptor arriba a la derecha). Actívalo: la página se recarga y este botón ya te deja pegar la lista.'
     }
   };
 
@@ -590,6 +680,24 @@
 
     dialog.appendChild(_el('p', 'help', cfg.help));
 
+    var launcher = _el('button', 'launcher', cfg.button);
+    launcher.type = 'button';
+    launcher.setAttribute('aria-expanded', 'false');
+
+    wrap.appendChild(dialog);
+    wrap.appendChild(launcher);
+    shadow.appendChild(wrap);
+
+    _ui = { wrap: wrap, dialog: dialog, launcher: launcher, area: null, result: null, item: null };
+
+    launcher.addEventListener('click', function () { _toggleDialog(); });
+    close.addEventListener('click', function () { _toggleDialog(false); });
+    dialog.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') { e.stopPropagation(); _toggleDialog(false); }
+    });
+
+    if (!cfg.action) return; /* Solo aviso (needsEditing) */
+
     var itemSelect = null;
     if (mode === 'grader') {
       var lbl = _el('label', 'field', 'Ítem de calificación');
@@ -627,21 +735,10 @@
     dialog.appendChild(_el('p', 'note',
       'La lista no se guarda ni sale de tu navegador. Better Aula no guarda ni envía nada a Moodle por ti.'));
 
-    var launcher = _el('button', 'launcher', cfg.button);
-    launcher.type = 'button';
-    launcher.setAttribute('aria-expanded', 'false');
+    _ui.area = area;
+    _ui.result = result;
+    _ui.item = itemSelect;
 
-    wrap.appendChild(dialog);
-    wrap.appendChild(launcher);
-    shadow.appendChild(wrap);
-
-    _ui = { wrap: wrap, dialog: dialog, launcher: launcher, area: area, result: result, item: itemSelect };
-
-    launcher.addEventListener('click', function () { _toggleDialog(); });
-    close.addEventListener('click', function () { _toggleDialog(false); });
-    dialog.addEventListener('keydown', function (e) {
-      if (e.key === 'Escape') { e.stopPropagation(); _toggleDialog(false); }
-    });
     clear.addEventListener('click', function () {
       area.value = '';
       result.textContent = '';
@@ -665,7 +762,7 @@
     _ui.dialog.classList.toggle('open', open);
     _ui.launcher.setAttribute('aria-expanded', open ? 'true' : 'false');
     _ui.wrap.classList.toggle('dark', document.documentElement.classList.contains('ba-dark-mode'));
-    if (open) _ui.area.focus();
+    if (open && _ui.area) _ui.area.focus();
   }
 
   function _run() {
